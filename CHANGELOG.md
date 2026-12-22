@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.4] - 2026-12-22
+
+### Added
+- **Module Version Reporting**: `whmcs.json` now declares the module version, so the Topeta Helper page shows the installed version instead of "unknown".
+- **Release Guard**: The release workflow now fails if the release tag does not match the version in `whmcs.json`.
+
+### Fixed
+- **Domain Search Error Handling**: `CheckAvailability` now returns `['error' => message]` on API errors instead of calling the non-existent `ResultsList::setError()`, which caused a fatal "Call to undefined method" during domain searches on WHMCS 9.x.
+- **Domain Search**: Availability checks now read Spaceship's documented `domains` / `result` answer; earlier versions showed no results. Domains are sent in batches of 20, and multi-part endings such as `.co.uk` are split correctly.
+- **Premium Domains in Search**: A premium name is never offered at the standard price. Without an active licence, with WHMCS premium domains turned off, or when Spaceship gives no registration price for it, it shows as unavailable.
+- **Premium Pricing**: Premium prices are set with the WHMCS 9 `setPremiumCostPricing()` call, and an empty `premiumPricing` list no longer marks a name as premium (Pro Version)
+- **Registration**: The registration request uses only documented fields. Nameservers are set after registration with the nameserver update call; if Spaceship is still processing the order, they are applied by the next domain sync.
+- **Renewal**: Renewals send the required current expiration date.
+- **Transfers**: Transfer requests send the required privacy setting and no longer send an undocumented `years` field.
+- **Contact Updates**: Contact changes are saved with `PUT /contacts` and the same clean-up as registrations.
+- **Contact Formatting**: Postal codes keep their letters (UK, Canada), accented letters are converted to plain ASCII (also on servers without the PHP `intl` extension), state codes are sent as state names, and phone numbers are sent as `+CC.NUMBER`.
+- **ID Protection Status**: Read from `privacyProtection.level`, so active protection no longer shows as off.
+- **DNS Records**: MX, CNAME and TXT values now show in WHMCS. Saving adds new records first and then deletes removed ones, and an edited CNAME is sent with Spaceship's `force` option so it does not conflict with the old one; SRV, CAA and system records are never changed.
+- **Nameserver Changes After Registration**: Nameservers saved by the customer are no longer replaced by the ones from a registration that was still pending.
+- **API Errors**: Validation errors now include Spaceship's per-field details, and the User-Agent reports the current module version.
+- **Module Log**: Error entries mask the API key, API secret and transfer code.
+
+### Changed
+- **Test Mode**: Has no effect; Spaceship has no public sandbox, so the setting no longer points to a host that does not exist.
+
 ## [2.2.3] - 2026-03-16
 
 ### Changed

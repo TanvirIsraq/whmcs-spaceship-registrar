@@ -17,7 +17,7 @@ An enhanced, high-performance registrar module for WHMCS that integrates with th
 - **Domain Lookup Provider**: Optimized availability checks tailored for high-volume searches.
 - **Transfer Status**: Real-time monitoring of incoming domain transfer progress.
 - **Adaptive Syncing**: Advanced status mapping handles `Registered`, `Expired`, `Grace Period`, and `Redemption` automatically.
-- **DNS Record Management**: Native support for A, AAAA, CNAME, MX, TXT, and SRV records.
+- **DNS Record Management**: Native support for A, AAAA, CNAME, MX, and TXT records. Other record types in the zone (SRV, CAA, ...) are left untouched.
 - **EPP Code Handling**: Secure retrieval of transfer authorization codes for clients.
 - **Smart Rate-Limit Protection**: Implements **Persistent Database Caching** to prevent "429 Too Many Requests" errors, even across multiple admin sessions.
 - **Optimized Contact Updates**: Deduplication logic prevents creating multiple identical contact IDs during updates.
@@ -30,7 +30,7 @@ Activation of the Premium version unlocks advanced automation tools, powered by 
 
 - **Automatic TLD Pricing Sync**: Automatically syncs your TLD costs (Register, Renew, Transfer) with the latest rates from Spaceship. Includes the automatic $0.18 ICANN fee.
   - *How to Sync*: Go to **System Settings > Domain Pricing** > click **Import TLD Pricing** > select **Spaceship** > click **Import**.
-- **Premium Domain Support & Markup**: Allows your customers to search for and purchase high-value "Premium" domains. Control your margins via the **Premium Domain Markup (%)** setting.
+- **Premium Domain Support & Markup**: Allows your customers to search for and purchase high-value "Premium" domains. Control your margins via the **Premium Domain Markup (%)** setting. Requires premium domains to be enabled in WHMCS (**System Settings > Domain Pricing**). Without an active PRO licence, premium names are shown as unavailable so they are never sold at the standard price.
 - **Status Dashboard**: Your module settings page will display a PRO badge and a live status line, confirming your license is active and your TLD sync is operational.
 
 ---
@@ -63,8 +63,8 @@ If you are upgrading an existing installation, you **must re-activate the module
 
 ### New Installation
 1. **Download**: Download the appropriate release file:
-   - Free Version: `whmcs-spaceship-registrar-v2.2.3.zip`
-   - Premium Version: `whmcs-spaceship-registrar-premium-v2.2.3.zip`
+   - Free Version: `whmcs-spaceship-registrar-v2.2.4.zip`
+   - Premium Version: `whmcs-spaceship-registrar-premium-v2.2.4.zip`
 2. **Upload**: Extract and upload the `modules/` folder into your **WHMCS root directory**.
 3. **Activate**:
    - Log in to your WHMCS Admin Area.

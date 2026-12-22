@@ -2,6 +2,7 @@
     "schema": "1.0",
     "type": "whmcs-registrars",
     "name": "spaceship",
+    "version": "2.2.4",
     "license": "mit",
     "category": "domains",
     "description": {

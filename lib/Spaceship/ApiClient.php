@@ -4,6 +4,11 @@ namespace Spaceship;
 
 class ApiClient
 {
+    /**
+     * Module version sent in the User-Agent header. Keep in step with whmcs.json.
+     */
+    const VERSION = '2.2.4';
+
     private $apiKey;
     private $apiSecret;
     private $testMode;
@@ -11,9 +16,13 @@ class ApiClient
 
     private $lastRequest;
     private $lastResponse;
+    private $lastHeaders = [];
 
     /**
      * ApiClient constructor.
+     *
+     * Spaceship has no public sandbox, so Test Mode does not change the API host.
+     * It is kept for configuration compatibility only.
      *
      * @param string $apiKey
      * @param string $apiSecret
@@ -24,20 +33,16 @@ class ApiClient
         $this->apiKey = $apiKey;
         $this->apiSecret = $apiSecret;
         $this->testMode = (bool) $testMode;
-
-        if ($this->testMode) {
-            $this->baseUrl = 'https://sandbox.spaceship.dev/api/v1';
-        }
     }
 
     /**
      * Send a request to the Spaceship API
      *
-     * @param string $method GET, POST, PUT, DELETE
+     * @param string $method GET, POST, PUT, PATCH, DELETE
      * @param string $endpoint API endpoint (e.g., /domains)
-     * @param array $params Request parameters
+     * @param array $params Query parameters (GET) or JSON body (other methods)
      * @param string $action Optional action name for WHMCS logging
-     * @return array API response
+     * @return array|null API response
      * @throws \Exception
      */
     public function request($method, $endpoint, $params = [], $action = '')
@@ -50,13 +55,16 @@ class ApiClient
             'X-API-Secret: ' . $this->apiSecret,
             'Content-Type: application/json',
             'Accept: application/json',
-            'User-Agent: WHMCS-Spaceship-Module/2.2.2',
+            'User-Agent: WHMCS-Spaceship-Module/' . self::VERSION,
         ];
 
         $requestBody = '';
-        if ($method === 'GET' && !empty($params)) {
-            $url .= '?' . \http_build_query($params);
-        } elseif (\in_array($method, ['POST', 'PUT', 'PATCH'])) {
+        if ($method === 'GET') {
+            if (!empty($params)) {
+                $url .= '?' . \http_build_query($params);
+            }
+        } elseif (\in_array($method, ['POST', 'PUT', 'PATCH'], true) || ($method === 'DELETE' && !empty($params))) {
+            // DELETE /dns/records takes a JSON list as its body
             $requestBody = \json_encode($params);
             \curl_setopt($ch, \CURLOPT_POSTFIELDS, $requestBody);
         }
@@ -68,6 +76,9 @@ class ApiClient
             'body' => $params
         ];
 
+        $this->lastHeaders = [];
+        $responseHeaders = &$this->lastHeaders;
+
         \curl_setopt($ch, \CURLOPT_URL, $url);
         \curl_setopt($ch, \CURLOPT_RETURNTRANSFER, true);
         \curl_setopt($ch, \CURLOPT_CUSTOMREQUEST, $method);
@@ -75,25 +86,51 @@ class ApiClient
         \curl_setopt($ch, \CURLOPT_SSL_VERIFYPEER, true);
         \curl_setopt($ch, \CURLOPT_SSL_VERIFYHOST, 2);
         \curl_setopt($ch, \CURLOPT_TIMEOUT, 30);
+        \curl_setopt($ch, \CURLOPT_HEADERFUNCTION, function ($curl, $line) use (&$responseHeaders) {
+            $pos = \strpos($line, ':');
+            if ($pos !== false) {
+                $responseHeaders[\strtolower(\trim(\substr($line, 0, $pos)))] = \trim(\substr($line, $pos + 1));
+            }
+            return \strlen($line);
+        });
 
         $response = \curl_exec($ch);
         $httpCode = \curl_getinfo($ch, \CURLINFO_HTTP_CODE);
         $error = \curl_error($ch);
         \curl_close($ch);
 
+        return $this->handleResponse($method, $response, $httpCode, $error, $action);
+    }
+
+    /**
+     * Log and decode a response; throw on transport or HTTP errors.
+     *
+     * @param string $method
+     * @param string|false $response Raw body
+     * @param int $httpCode
+     * @param string $error cURL error
+     * @param string $action
+     * @return array|null
+     * @throws \Exception
+     */
+    protected function handleResponse($method, $response, $httpCode, $error, $action)
+    {
         $this->lastResponse = [
             'httpCode' => $httpCode,
             'body' => $response,
+            'headers' => $this->lastHeaders,
             'error' => $error
         ];
 
         // Log to WHMCS Module Log if function exists
         if (\function_exists('logModuleCall') && !empty($action)) {
-            $processedResponse = \json_decode($response, true);
+            $processedResponse = \json_decode((string) $response, true);
 
-            // If response is empty but we have a success code, provide a helpful message
             if (empty($response) && $httpCode >= 200 && $httpCode < 300) {
-                $processedResponse = ['status' => 'success', 'http_code' => $httpCode, 'message' => 'Empty response (typical for 204 No Content)'];
+                $processedResponse = ['status' => 'success', 'http_code' => $httpCode, 'message' => 'Empty response (typical for 202/204)'];
+                if (isset($this->lastHeaders['spaceship-async-operationid'])) {
+                    $processedResponse['asyncOperationId'] = $this->lastHeaders['spaceship-async-operationid'];
+                }
             } elseif (empty($response)) {
                 $processedResponse = ['status' => 'error', 'http_code' => $httpCode, 'message' => 'Empty response from server'];
             }
@@ -112,20 +149,65 @@ class ApiClient
             throw new \Exception("Spaceship API Curl Error: " . $error);
         }
 
-        $result = \json_decode($response, true);
+        $result = \json_decode((string) $response, true);
 
         if ($httpCode >= 400) {
-            $message = isset($result['detail']) ? $result['detail'] : 'Unknown API Error';
-            throw new \Exception("Spaceship API Error ($httpCode): " . $message);
+            throw new \Exception("Spaceship API Error ($httpCode): " . self::errorMessage($result));
         }
 
         return $result;
+    }
+
+    /**
+     * Build a readable message from a Spaceship problem response,
+     * including the per-field details of a validation error.
+     *
+     * @param mixed $result Decoded error body
+     * @return string
+     */
+    public static function errorMessage($result)
+    {
+        $message = (\is_array($result) && isset($result['detail']) && $result['detail'] !== '')
+            ? (string) $result['detail']
+            : 'Unknown API Error';
+
+        if (\is_array($result) && !empty($result['data']) && \is_array($result['data'])) {
+            $fields = [];
+            foreach ($result['data'] as $item) {
+                if (!\is_array($item)) {
+                    continue;
+                }
+                $field = isset($item['field']) ? (string) $item['field'] : '';
+                $details = isset($item['details']) ? (string) $item['details'] : '';
+                if ($field !== '' || $details !== '') {
+                    $fields[] = \trim($field . ': ' . $details, ': ');
+                }
+            }
+            if (!empty($fields)) {
+                $message .= ' (' . \implode('; ', $fields) . ')';
+            }
+        }
+
+        return $message;
+    }
+
+    /**
+     * Value of a header from the last response (case-insensitive), or null.
+     *
+     * @param string $name
+     * @return string|null
+     */
+    public function getLastHeader($name)
+    {
+        $name = \strtolower($name);
+        return isset($this->lastHeaders[$name]) ? $this->lastHeaders[$name] : null;
     }
 
     public function getLastRequest()
     {
         return $this->lastRequest;
     }
+
     public function getLastResponse()
     {
         return $this->lastResponse;

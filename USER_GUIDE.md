@@ -24,13 +24,13 @@ Automate your domain registration, renewals, and management with the Spaceship.c
 - **Topeta Helper Addon** (Required for Premium features).
 
 ### 1.1 Choose the Correct Package
-- **Free Package**: `whmcs-spaceship-registrar-v2.2.3.zip`  
+- **Free Package**: `whmcs-spaceship-registrar-v2.2.4.zip`  
   Available from the public release page of the free repo.
-- **Premium Package**: `whmcs-spaceship-registrar-premium-v2.2.3.zip`  
+- **Premium Package**: `whmcs-spaceship-registrar-premium-v2.2.4.zip`  
   Available on your Topeta customer portal (https://my.topeta.com/dashboard/).
 
 ### 2. Uploading the Files
-1. Download the `whmcs-spaceship-registrar-premium-v2.2.3.zip`.
+1. Download the `whmcs-spaceship-registrar-premium-v2.2.4.zip`.
 2. Extract the files to your WHMCS root directory.
 3. The files should land in `modules/registrars/spaceship/`.
 
@@ -79,6 +79,7 @@ Activation of the PRO version unlocks advanced automation tools.
 ### 2. Premium Domain Support & Markup
 - **Feature**: Allows your customers to search for and purchase high-value “Premium” domains.
 - **Markup Control**: In the module settings, use the **Premium Domain Markup (%)** field to add your desired profit margin (e.g., 10%) on top of the wholesale premium cost.
+- **Requirement**: Premium domains must be enabled in WHMCS (**System Settings > Domain Pricing**). If they are off, or the PRO licence is not active, premium names are shown as unavailable so they are never sold at the standard price.
 
 ### 3. PRO Status Badge
 - Your module settings page will display a **PRO** badge and a live status line, confirming your license is active and your TLD sync is operational.

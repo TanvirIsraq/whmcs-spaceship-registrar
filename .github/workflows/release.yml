@@ -33,6 +33,19 @@ jobs:
           echo "TAG=$TAG" >> "$GITHUB_OUTPUT"
           echo "Detected version tag: $TAG"
 
+      # ── Guard: release tag must match whmcs.json "version" ────────────
+      - name: Check tag matches whmcs.json version
+        run: |
+          TAG="${{ steps.version.outputs.TAG }}"
+          JSON_VERSION="$(jq -r '.version // empty' whmcs.json)"
+          if [ -z "$JSON_VERSION" ]; then
+            echo "::error::whmcs.json has no \"version\" field"; exit 1
+          fi
+          if [ "${TAG#v}" != "$JSON_VERSION" ]; then
+            echo "::error::Tag $TAG does not match whmcs.json version $JSON_VERSION"; exit 1
+          fi
+          echo "Tag $TAG matches whmcs.json version $JSON_VERSION"
+
       # ── 3. Build distributable ZIP with WHMCS nested structure ───────
       # Source repo is flat (root-level files).
       # ZIP must have: modules/registrars/spaceship/ for direct extraction to WHMCS root.

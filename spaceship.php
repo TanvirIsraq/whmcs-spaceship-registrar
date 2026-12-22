@@ -47,7 +47,7 @@ function spaceship_getConfigArray()
             'FriendlyName' => ' ',
             'Type' => 'System',
             'Value' => '<div class="alert alert-info" style="margin: 5px 0;">
-                <h4 style="margin: 0 0 10px 0;">Spaceship.com Registrar Module v2.2.3{PRO_BADGE}</h4>
+                <h4 style="margin: 0 0 10px 0;">Spaceship.com Registrar Module v2.2.4{PRO_BADGE}</h4>
                 <p style="margin-bottom: 10px;">Automate domain registration and management via the Spaceship Public API.</p>
                 <div style="margin: 10px 0;">{STATUS_LINE}</div>
                 <hr style="margin: 10px 0;">
@@ -75,7 +75,7 @@ function spaceship_getConfigArray()
             'FriendlyName' => 'Test Mode',
             'Type' => 'yesno',
             'OptionName' => 'sandbox',
-            'Description' => 'Tick to enable test mode (Currently Unavailable - Spaceship has no public sandbox yet)',
+            'Description' => 'Has no effect: Spaceship has no public sandbox, so all requests go to the live API.',
         ],
     ];
 
@@ -123,9 +123,31 @@ if (!\function_exists('_spaceship_get_client')) {
         return new ApiClient(
             $params['APIKey'],
             $params['APISecret'],
-            $params['TestMode'] === 'on'
+            ($params['TestMode'] ?? '') === 'on'
         );
     }
+}
+
+/**
+ * Log a module error without exposing credentials or transfer codes.
+ *
+ * @param string $action
+ * @param array $params
+ * @param string $message
+ * @return void
+ */
+function _spaceship_log_error($action, $params, $message)
+{
+    if (!\function_exists('logModuleCall')) {
+        return;
+    }
+    $secrets = [];
+    foreach (['APIKey', 'APISecret', 'eppcode', 'transfersecret'] as $key) {
+        if (!empty($params[$key]) && \is_string($params[$key])) {
+            $secrets[] = $params[$key];
+        }
+    }
+    \logModuleCall('spaceship', $action, $params, $message, '', $secrets);
 }
 
 /**
@@ -161,6 +183,8 @@ function _spaceship_get_domain_info($params, $force = false)
 
 /**
  * Helper to fetch privacy status with persistent database caching.
+ *
+ * GET /domains/{domain} returns privacyProtection.level: "public" or "high".
  */
 function _spaceship_get_privacy_status($params, $force = false)
 {
@@ -173,15 +197,10 @@ function _spaceship_get_privacy_status($params, $force = false)
         }
     }
 
-    // Use main domain info endpoint which is reliable
     $result = _spaceship_get_domain_info($params, $force);
 
-    $status = 'off';
-
-    // Check for 'privacyLevel' which is the official API spec
-    if (isset($result['privacyLevel']) && $result['privacyLevel'] !== 'PUBLIC') {
-        $status = 'on';
-    }
+    $level = isset($result['privacyProtection']['level']) ? \strtolower((string) $result['privacyProtection']['level']) : '';
+    $status = ($level === 'high') ? 'on' : 'off';
 
     Cache::set($domain, 'privacy_status', $status, 290);
     return $status;
@@ -190,63 +209,175 @@ function _spaceship_get_privacy_status($params, $force = false)
 /**
  * Check the availability of one or more domains.
  *
+ * POST /domains/available takes up to 20 domains and answers with
+ * domains[]: {domain, result, premiumPricing[]}. result is one of
+ * available, taken, invalidDomainName, tldNotSupported, unexpectedError.
+ *
  * @param array $params
- * @return \WHMCS\Domains\DomainLookup\ResultsList
+ * @return \WHMCS\Domains\DomainLookup\ResultsList|array
  */
 function spaceship_CheckAvailability($params)
 {
     $client = _spaceship_get_client($params);
-    $searchTerm = $params['searchTerm'];
-    $tldsToInclude = $params['tldsToInclude'];
-    $isOverride = $params['isOverride'];
+
+    // The API expects ASCII (A-label) names
+    $searchTerm = !empty($params['isIdnDomain']) && !empty($params['punyCodeSearchTerm'])
+        ? $params['punyCodeSearchTerm']
+        : $params['searchTerm'];
+    $searchTerm = \strtolower(\trim((string) $searchTerm, ". \t\n\r\0\x0B"));
 
     $domainsToCheck = [];
-    if ($isOverride) {
+    if (!empty($params['isOverride'])) {
         $domainsToCheck[] = $searchTerm;
     } else {
-        foreach ($tldsToInclude as $tld) {
-            $domainsToCheck[] = $searchTerm . $tld;
+        foreach ((array) ($params['tldsToInclude'] ?? []) as $tld) {
+            $tld = \strtolower(\trim((string) $tld, ". \t\n\r\0\x0B"));
+            if ($tld !== '' && $searchTerm !== '') {
+                $domainsToCheck[] = $searchTerm . '.' . $tld;
+            }
         }
     }
+    $domainsToCheck = \array_values(\array_unique($domainsToCheck));
 
     try {
-        $result = $client->request('POST', "/domains/available", ['domains' => $domainsToCheck], 'CheckAvailability');
         $results = new \WHMCS\Domains\DomainLookup\ResultsList();
+        $premiumHandler = null; // resolved once, only when a premium name is found
 
-        foreach ($result['items'] as $item) {
-            $searchResult = new \WHMCS\Domains\DomainLookup\SearchResult($item['domain'], $item['tld']);
+        foreach (\array_chunk($domainsToCheck, 20) as $chunk) {
+            $result = $client->request('POST', '/domains/available', ['domains' => $chunk], 'CheckAvailability');
 
-            // Default status: treat unknown as registered to be safe
-            $status = \WHMCS\Domains\DomainLookup\SearchResult::STATUS_REGISTERED;
+            foreach ((array) ($result['domains'] ?? []) as $item) {
+                if (!\is_array($item)) {
+                    continue;
+                }
+                $name = \strtolower(\trim((string) ($item['domain'] ?? ''), '.'));
+                $dotPos = \strpos($name, '.');
+                if ($dotPos === false || $dotPos === 0) {
+                    continue;
+                }
 
-            if ($item['isAvailable']) {
-                $status = \WHMCS\Domains\DomainLookup\SearchResult::STATUS_NOT_REGISTERED;
+                // Split at the first dot so multi-label endings (co.uk) stay intact
+                $searchResult = new \WHMCS\Domains\DomainLookup\SearchResult(\substr($name, 0, $dotPos), '.' . \substr($name, $dotPos + 1));
+                $status = _spaceship_map_availability((string) ($item['result'] ?? ''));
 
-                // PREMIUM FEATURE: Search Enhancer (Process Pricing Markup)
-                $configPath = __DIR__ . '/lib/Spaceship/Premium/Config.php';
-                if (isset($item['premiumPricing']) && \file_exists($configPath)) {
-                    require_once $configPath;
-                    if (\class_exists('\Spaceship\Premium\Config') && \Spaceship\Premium\Config::isActive($params)) {
-                        $enhancerFile = __DIR__ . '/lib/Spaceship/Premium/SearchEnhancer.php';
-                        if (\file_exists($enhancerFile)) {
-                            require_once $enhancerFile;
-                            \Spaceship\Premium\SearchEnhancer::processPremiumAvailability($searchResult, $item, $params);
+                if ($status === \WHMCS\Domains\DomainLookup\SearchResult::STATUS_NOT_REGISTERED) {
+                    $premium = _spaceship_premium_prices($item);
+                    if ($premium !== null) {
+                        // A premium name is offered only with premium pricing (WHMCS premium
+                        // domains on and a licensed enhancer); otherwise it must not be sold
+                        // at the standard price.
+                        $applied = false;
+                        if ($premium !== false && !empty($params['premiumEnabled'])) {
+                            if ($premiumHandler === null) {
+                                $premiumHandler = _spaceship_premium_handler_available($params);
+                            }
+                            if ($premiumHandler) {
+                                $applied = \Spaceship\Premium\SearchEnhancer::processPremiumAvailability($searchResult, $premium, $params);
+                            }
+                        }
+                        if (!$applied) {
+                            $status = \WHMCS\Domains\DomainLookup\SearchResult::STATUS_RESERVED;
                         }
                     }
                 }
-            }
 
-            $searchResult->setStatus($status);
-            $results->append($searchResult);
+                $searchResult->setStatus($status);
+                $results->append($searchResult);
+            }
         }
 
         return $results;
     } catch (\Exception $e) {
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'CheckAvailability Error', $params, $e->getMessage());
+            _spaceship_log_error('CheckAvailability Error', $params, $e->getMessage());
         }
-        return (new \WHMCS\Domains\DomainLookup\ResultsList())->setError($e->getMessage());
+        return ['error' => $e->getMessage()];
     }
+}
+
+/**
+ * Map a Spaceship availability result to a WHMCS SearchResult status.
+ *
+ * @param string $result
+ * @return string
+ */
+function _spaceship_map_availability($result)
+{
+    $class = '\WHMCS\Domains\DomainLookup\SearchResult';
+    switch ($result) {
+        case 'available':
+            return \constant($class . '::STATUS_NOT_REGISTERED');
+        case 'taken':
+            return \constant($class . '::STATUS_REGISTERED');
+        case 'tldNotSupported':
+            return \defined($class . '::STATUS_TLD_NOT_SUPPORTED')
+                ? \constant($class . '::STATUS_TLD_NOT_SUPPORTED')
+                : \constant($class . '::STATUS_UNKNOWN');
+        default:
+            // invalidDomainName, unexpectedError, or a value added later
+            return \constant($class . '::STATUS_UNKNOWN');
+    }
+}
+
+/**
+ * Premium prices from an availability item, or null when the name is not premium.
+ *
+ * premiumPricing is always present; an empty list means a standard-priced name.
+ * A non-empty list without a usable register price returns false: the name is
+ * premium but cannot be priced, so it must not be sold.
+ *
+ * @param array $item
+ * @return array|false|null ['register' => float, 'renew' => float|null, 'currency' => string],
+ *                          false for an unpriceable premium name, null for a standard name
+ */
+function _spaceship_premium_prices($item)
+{
+    $prices = [];
+    foreach ((array) ($item['premiumPricing'] ?? []) as $price) {
+        if (!\is_array($price) || !isset($price['operation'], $price['price'])) {
+            continue;
+        }
+        $prices[(string) $price['operation']] = [
+            'price' => (float) $price['price'],
+            'currency' => isset($price['currency']) ? (string) $price['currency'] : 'USD',
+        ];
+    }
+
+    if (empty($item['premiumPricing'])) {
+        return null;
+    }
+    if (!isset($prices['register']) || $prices['register']['price'] <= 0) {
+        return false;
+    }
+
+    return [
+        'register' => $prices['register']['price'],
+        'renew' => isset($prices['renew']) && $prices['renew']['price'] > 0 ? $prices['renew']['price'] : null,
+        'currency' => $prices['register']['currency'],
+    ];
+}
+
+/**
+ * Whether the licensed premium search enhancer can price premium names.
+ *
+ * @param array $params
+ * @return bool
+ */
+function _spaceship_premium_handler_available($params)
+{
+    $configPath = __DIR__ . '/lib/Spaceship/Premium/Config.php';
+    $enhancerFile = __DIR__ . '/lib/Spaceship/Premium/SearchEnhancer.php';
+    if (!\file_exists($configPath) || !\file_exists($enhancerFile)) {
+        return false;
+    }
+
+    require_once $configPath;
+    if (!\class_exists('\Spaceship\Premium\Config') || !\Spaceship\Premium\Config::isActive($params)) {
+        return false;
+    }
+
+    require_once $enhancerFile;
+    return \class_exists('\Spaceship\Premium\SearchEnhancer');
 }
 
 /**
@@ -261,41 +392,291 @@ function _spaceship_prepare_contact_data($params, $type)
     // WHMCS uses 'firstname', 'lastname' etc for registrant (no prefix)
     // and 'adminfirstname', 'adminlastname' etc for admin
     $prefix = ($type === 'registrant') ? '' : $type;
+    $get = function ($field) use ($params, $prefix) {
+        if ($prefix !== '' && isset($params[$prefix . $field]) && $params[$prefix . $field] !== '') {
+            return $params[$prefix . $field];
+        }
+        return isset($params[$field]) ? $params[$field] : '';
+    };
 
-    // 1. Resolve Phone with global fallback
-    $phone = $params["{$prefix}phonenumberformatted"]
-        ?? $params["{$prefix}fullphonenumber"]
-        ?? $params["{$prefix}phonenumber"]
-        ?? $params['phonenumberformatted']
-        ?? $params['fullphonenumber']
-        ?? $params['phonenumber']
-        ?? '';
+    $country = \strtoupper(\trim((string) $get('country')));
 
-    $postalRaw = \trim($params["{$prefix}postcode"] ?? $params['postcode'] ?? '');
-    $postalCode = \preg_replace('/[^0-9\\s-]/', '', $postalRaw);
-    $postalCode = \preg_replace('/\\s+/', ' ', $postalCode);
-    $postalCode = \trim($postalCode);
+    // phonenumberformatted is already +CC.NUMBER; otherwise build it from the calling code
+    $phone = (string) $get('phonenumberformatted');
+    if (!\preg_match('/^\+\d{1,3}\.\d{4,}$/', \trim($phone))) {
+        $phone = _spaceship_format_phone((string) $get('phonenumber'), $country, (string) $get('phonecc'));
+    }
 
-    $data = [
-        'firstName' => \trim($params["{$prefix}firstname"] ?? $params['firstname'] ?? ''),
-        'lastName' => \trim($params["{$prefix}lastname"] ?? $params['lastname'] ?? ''),
-        'organization' => \trim($params["{$prefix}companyname"] ?? $params['companyname'] ?? ''),
-        'email' => \trim($params["{$prefix}email"] ?? $params['email'] ?? ''),
-        'address1' => \trim($params["{$prefix}address1"] ?? $params['address1'] ?? ''),
-        'address2' => \trim($params["{$prefix}address2"] ?? $params['address2'] ?? ''),
-        'city' => \trim($params["{$prefix}city"] ?? $params['city'] ?? ''),
-        'country' => $params["{$prefix}country"] ?? $params['country'] ?? '',
-        'stateProvince' => \trim($params["{$prefix}fullstate"] ?? $params['fullstate'] ?? $params['state'] ?? ''),
-        'postalCode' => $postalCode,
-        'phone' => \trim($phone),
+    // fullstate is the state name; state may be a code
+    $state = (string) $get('fullstate');
+    if (\trim($state) === '') {
+        $state = _spaceship_state_name((string) $get('state'), $country);
+    }
+
+    return _spaceship_build_contact([
+        'firstName' => $get('firstname'),
+        'lastName' => $get('lastname'),
+        'organization' => $get('companyname'),
+        'email' => $get('email'),
+        'address1' => $get('address1'),
+        'address2' => $get('address2'),
+        'city' => $get('city'),
+        'country' => $country,
+        'stateProvince' => $state,
+        'postalCode' => $get('postcode'),
+        'phone' => $phone,
+    ]);
+}
+
+/**
+ * Clean contact fields so they match the PUT /contacts patterns.
+ *
+ * Names, city and state allow letters, spaces, apostrophes and hyphens;
+ * addresses allow letters, digits and # & ' ( ) . / : ; , - \ ; organization
+ * must be ASCII; postal codes allow letters, digits, spaces and hyphens;
+ * phone is +CC.NUMBER. Accented letters are converted to plain ASCII.
+ * Empty optional fields are left out.
+ *
+ * @param array $data Raw contact fields (Spaceship names)
+ * @return array
+ */
+function _spaceship_build_contact(array $data)
+{
+    $nameLike = function ($value, $extra = '') {
+        $value = _spaceship_ascii((string) $value);
+        $value = \preg_replace('/[^A-Za-z\s\'`' . $extra . '-]+/', ' ', $value);
+        return \trim(\preg_replace('/\s+/', ' ', $value), " `");
+    };
+
+    $address = function ($value) {
+        $value = _spaceship_ascii((string) $value);
+        $value = \preg_replace('/[^\d#&\'()\.\/:;A-Za-z\s,\\\\-]+/', ' ', $value);
+        return \trim(\preg_replace('/\s+/', ' ', $value));
+    };
+
+    $postal = _spaceship_ascii((string) ($data['postalCode'] ?? ''));
+    $postal = \preg_replace('/[^\dA-Za-z\s-]+/', '', $postal);
+    $postal = \trim(\preg_replace('/\s+/', ' ', $postal));
+    $postal = \substr(\strtoupper($postal), 0, 16);
+
+    $organization = \trim(\preg_replace('/[^\x20-\x7E]+/', '', _spaceship_ascii((string) ($data['organization'] ?? ''))));
+
+    $state = $nameLike($data['stateProvince'] ?? '');
+    if (!\preg_match('/[A-Za-z]/', $state)) {
+        $state = '';
+    }
+
+    $clean = [
+        'firstName' => $nameLike($data['firstName'] ?? ''),
+        'lastName' => $nameLike($data['lastName'] ?? ''),
+        'organization' => $organization,
+        'email' => \trim((string) ($data['email'] ?? '')),
+        'address1' => $address($data['address1'] ?? ''),
+        'address2' => $address($data['address2'] ?? ''),
+        'city' => $nameLike($data['city'] ?? '', '\.'),
+        'country' => \strtoupper(\trim((string) ($data['country'] ?? ''))),
+        'stateProvince' => $state,
+        'postalCode' => $postal,
+        'phone' => \trim((string) ($data['phone'] ?? '')),
     ];
 
-    // Remove empty optional fields. Required fields must stay (even if empty) to satisfy API schema.
-    $required = ['firstName', 'lastName', 'email', 'address1', 'city', 'country', 'postalCode', 'phone'];
+    // Required fields stay even when empty so the API reports what is missing
+    $required = ['firstName', 'lastName', 'email', 'address1', 'city', 'country', 'phone'];
 
-    return \array_filter($data, function ($value, $key) use ($required) {
-        return $value !== '' || \in_array($key, $required);
+    return \array_filter($clean, function ($value, $key) use ($required) {
+        return $value !== '' || \in_array($key, $required, true);
     }, ARRAY_FILTER_USE_BOTH);
+}
+
+/**
+ * Accented Latin letters (UTF-8) and their plain ASCII spelling.
+ *
+ * @return array
+ */
+function _spaceship_latin_map()
+{
+    static $map = null;
+    if ($map !== null) {
+        return $map;
+    }
+
+    $groups = [
+        ['"', '“ ”'],
+        ["'", '‘ ’ ʼ'],
+        ['-', '– —'],
+        ['A', 'À Á Â Ã Ä Å Ā Ă Ą Ǎ Ḁ Ạ Ả Ấ Ầ Ẩ Ẫ Ậ Ắ Ằ Ẳ Ẵ Ặ'],
+        ['AE', 'Æ'],
+        ['B', 'Ḃ Ḅ Ḇ'],
+        ['C', 'Ç Ć Ĉ Ċ Č Ḉ'],
+        ['D', 'Ď Ḋ Ḍ Ḏ Ḑ Ḓ Đ Ð'],
+        ['E', 'È É Ê Ë Ē Ĕ Ė Ę Ě Ḕ Ḗ Ḙ Ḛ Ḝ Ẹ Ẻ Ẽ Ế Ề Ể Ễ Ệ Ə'],
+        ['F', 'Ḟ'],
+        ['G', 'Ĝ Ğ Ġ Ģ Ḡ'],
+        ['H', 'Ĥ Ḣ Ḥ Ḧ Ḩ Ḫ Ħ'],
+        ['I', 'Ì Í Î Ï Ĩ Ī Ĭ Į İ Ǐ Ḭ Ḯ Ỉ Ị'],
+        ['IJ', 'Ĳ'],
+        ['J', 'Ĵ'],
+        ['K', 'Ķ Ḱ Ḳ Ḵ'],
+        ['L', 'Ĺ Ļ Ľ Ŀ Ḷ Ḹ Ḻ Ḽ Ł'],
+        ['M', 'Ḿ Ṁ Ṃ'],
+        ['N', 'Ñ Ń Ņ Ň Ṅ Ṇ Ṉ Ṋ Ŋ'],
+        ['O', 'Ò Ó Ô Õ Ö Ō Ŏ Ő Ơ Ǒ Ṍ Ṏ Ṑ Ṓ Ọ Ỏ Ố Ồ Ổ Ỗ Ộ Ớ Ờ Ở Ỡ Ợ Ø'],
+        ['OE', 'Œ'],
+        ['P', 'Ṕ Ṗ'],
+        ['R', 'Ŕ Ŗ Ř Ṙ Ṛ Ṝ Ṟ'],
+        ['S', 'Ś Ŝ Ş Š Ș Ṡ Ṣ Ṥ Ṧ Ṩ'],
+        ['SS', 'ẞ'],
+        ['T', 'Ţ Ť Ț Ṫ Ṭ Ṯ Ṱ Ŧ'],
+        ['TH', 'Þ'],
+        ['U', 'Ù Ú Û Ü Ũ Ū Ŭ Ů Ű Ų Ư Ǔ Ǖ Ǘ Ǚ Ǜ Ṳ Ṵ Ṷ Ṹ Ṻ Ụ Ủ Ứ Ừ Ử Ữ Ự'],
+        ['V', 'Ṽ Ṿ'],
+        ['W', 'Ŵ Ẁ Ẃ Ẅ Ẇ Ẉ'],
+        ['X', 'Ẋ Ẍ'],
+        ['Y', 'Ý Ŷ Ÿ Ẏ Ỳ Ỵ Ỷ Ỹ'],
+        ['Z', 'Ź Ż Ž Ẑ Ẓ Ẕ'],
+        ['a', 'à á â ã ä å ā ă ą ǎ ḁ ẚ ạ ả ấ ầ ẩ ẫ ậ ắ ằ ẳ ẵ ặ'],
+        ['ae', 'æ'],
+        ['b', 'ḃ ḅ ḇ'],
+        ['c', 'ç ć ĉ ċ č ḉ'],
+        ['d', 'ď ḋ ḍ ḏ ḑ ḓ đ ð'],
+        ['e', 'è é ê ë ē ĕ ė ę ě ḕ ḗ ḙ ḛ ḝ ẹ ẻ ẽ ế ề ể ễ ệ ə'],
+        ['f', 'ḟ'],
+        ['g', 'ĝ ğ ġ ģ ḡ'],
+        ['h', 'ĥ ḣ ḥ ḧ ḩ ḫ ẖ ħ'],
+        ['i', 'ì í î ï ĩ ī ĭ į ǐ ḭ ḯ ỉ ị ı'],
+        ['ij', 'ĳ'],
+        ['j', 'ĵ'],
+        ['k', 'ķ ḱ ḳ ḵ'],
+        ['l', 'ĺ ļ ľ ŀ ḷ ḹ ḻ ḽ ł'],
+        ['m', 'ḿ ṁ ṃ'],
+        ['n', 'ñ ń ņ ň ŉ ṅ ṇ ṉ ṋ ŋ'],
+        ['o', 'ò ó ô õ ö ō ŏ ő ơ ǒ ṍ ṏ ṑ ṓ ọ ỏ ố ồ ổ ỗ ộ ớ ờ ở ỡ ợ ø'],
+        ['oe', 'œ'],
+        ['p', 'ṕ ṗ'],
+        ['q', 'ĸ'],
+        ['r', 'ŕ ŗ ř ṙ ṛ ṝ ṟ'],
+        ['s', 'ś ŝ ş š ș ṡ ṣ ṥ ṧ ṩ ẛ ſ'],
+        ['ss', 'ß'],
+        ['t', 'ţ ť ț ṫ ṭ ṯ ṱ ẗ ŧ'],
+        ['th', 'þ'],
+        ['u', 'ù ú û ü ũ ū ŭ ů ű ų ư ǔ ǖ ǘ ǚ ǜ ṳ ṵ ṷ ṹ ṻ ụ ủ ứ ừ ử ữ ự'],
+        ['v', 'ṽ ṿ'],
+        ['w', 'ŵ ẁ ẃ ẅ ẇ ẉ ẘ'],
+        ['x', 'ẋ ẍ'],
+        ['y', 'ý ÿ ŷ ẏ ẙ ỳ ỵ ỷ ỹ'],
+        ['z', 'ź ż ž ẑ ẓ ẕ'],
+    ];
+
+    $map = [];
+    foreach ($groups as $group) {
+        foreach (\explode(' ', $group[1]) as $letter) {
+            $map[$letter] = $group[0];
+        }
+    }
+
+    return $map;
+}
+
+/**
+ * Convert accented and other non-ASCII letters to plain ASCII where possible.
+ *
+ * @param string $value
+ * @return string
+ */
+function _spaceship_ascii($value)
+{
+    $value = \trim((string) $value);
+    if ($value === '' || !\preg_match('/[^\x20-\x7E]/', $value)) {
+        return $value;
+    }
+
+    $converted = false;
+    if (\class_exists('Transliterator')) {
+        $ascii = \Transliterator::create('Any-Latin; Latin-ASCII');
+        $converted = $ascii ? $ascii->transliterate($value) : false;
+    }
+    if (!\is_string($converted) || $converted === '') {
+        // Without the intl extension: iconv drops accented letters on some
+        // servers ("José" -> "Jos"), so map the common Latin ones first.
+        $value = \strtr($value, _spaceship_latin_map());
+        $converted = \function_exists('iconv') ? @\iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $value) : false;
+    }
+
+    return (\is_string($converted) && $converted !== '') ? $converted : $value;
+}
+
+/**
+ * Format a phone number as Spaceship's +CC.NUMBER.
+ *
+ * @param string $phone As entered (may already be +CC.NUMBER or +CC NUMBER)
+ * @param string $country ISO 3166-1 alpha-2 code, used to look up the calling code
+ * @param string $callingCode Calling code if WHMCS supplied one
+ * @return string
+ */
+function _spaceship_format_phone($phone, $country = '', $callingCode = '')
+{
+    $phone = \trim((string) $phone);
+    if ($phone === '' || \preg_match('/^\+\d{1,3}\.\d{4,}$/', $phone)) {
+        return $phone;
+    }
+
+    // "+44.20 7946 0018" -> keep the code, strip the rest
+    if (\preg_match('/^\+(\d{1,3})\.(.*)$/', $phone, $m)) {
+        return '+' . $m[1] . '.' . \preg_replace('/\D/', '', $m[2]);
+    }
+
+    $digits = \preg_replace('/\D/', '', $phone);
+    $callingCode = \preg_replace('/\D/', '', (string) $callingCode);
+
+    if ($callingCode === '' && $country !== '' && \class_exists('\WHMCS\Utility\Country')) {
+        try {
+            $countries = new \WHMCS\Utility\Country();
+            $callingCode = \preg_replace('/\D/', '', (string) $countries->getCallingCode($country));
+        } catch (\Throwable $e) {
+            $callingCode = '';
+        }
+    }
+
+    if ($callingCode !== '') {
+        if ($phone[0] !== '+') {
+            // National number: drop the trunk prefix 0 (Italy keeps it)
+            $national = \in_array(\strtoupper((string) $country), ['IT', 'SM', 'VA'], true) ? $digits : \ltrim($digits, '0');
+            return '+' . $callingCode . '.' . ($national !== '' ? $national : $digits);
+        }
+        if (\strpos($digits, $callingCode) === 0 && \strlen($digits) > \strlen($callingCode)) {
+            return '+' . $callingCode . '.' . \substr($digits, \strlen($callingCode));
+        }
+        // +CC of another country: the split point is unknown, so leave it for the API to reject
+    }
+
+    return '+' . $digits;
+}
+
+/**
+ * Resolve a WHMCS state code to its name (Spaceship only accepts letters).
+ *
+ * @param string $state
+ * @param string $country
+ * @return string
+ */
+function _spaceship_state_name($state, $country)
+{
+    $state = \trim((string) $state);
+    if ($state === '' || $country === '' || !\class_exists('\WHMCS\Utility\Country')) {
+        return $state;
+    }
+
+    try {
+        $countries = new \WHMCS\Utility\Country();
+        $name = $countries->getStateNameFromCode($country, $state);
+        if (\is_string($name) && \trim($name) !== '') {
+            return \trim($name);
+        }
+    } catch (\Throwable $e) {
+        // keep the value as given
+    }
+
+    return $state;
 }
 
 /**
@@ -308,19 +689,34 @@ function _spaceship_prepare_contact_data($params, $type)
  */
 function _spaceship_save_contact($client, $params, $type)
 {
+    return _spaceship_put_contact($client, _spaceship_prepare_contact_data($params, $type), 'SaveContact');
+}
+
+/**
+ * Save cleaned contact data with PUT /contacts and return its contact ID.
+ *
+ * @param ApiClient $client
+ * @param array $data Output of _spaceship_build_contact()
+ * @param string $action Log label
+ * @return string
+ * @throws \Exception
+ */
+function _spaceship_put_contact($client, array $data, $action)
+{
     global $spaceshipContactCache;
-
-    $data = _spaceship_prepare_contact_data($params, $type);
-    if ($data['postalCode'] !== '' && !\preg_match('/^[\\d-][\\d\\s-]+[\\d-]$|^[\\d-]{0,2}$/', $data['postalCode'])) {
-        throw new \Exception('Invalid postal code. Allowed: digits, spaces, hyphen.');
+    if (!\is_array($spaceshipContactCache)) {
+        $spaceshipContactCache = [];
     }
-    $cacheKey = md5(json_encode($data));
 
+    $cacheKey = \md5(\json_encode($data));
     if (isset($spaceshipContactCache[$cacheKey])) {
         return $spaceshipContactCache[$cacheKey];
     }
 
-    $result = $client->request('PUT', '/contacts', $data, 'SaveContact');
+    $result = $client->request('PUT', '/contacts', $data, $action);
+    if (empty($result['contactId'])) {
+        throw new \Exception('Spaceship did not return a contact ID.');
+    }
     $spaceshipContactCache[$cacheKey] = $result['contactId'];
 
     return $result['contactId'];
@@ -351,66 +747,165 @@ function spaceship_GetAccountBalance($params)
 /**
  * Register a domain.
  *
+ * POST /domains/{domain} takes no nameservers and runs asynchronously
+ * (202 + spaceship-async-operationid). The module waits briefly for the
+ * operation, then sets the nameservers with PUT /domains/{domain}/nameservers.
+ * If registration is still pending, the nameservers are kept and applied by
+ * the next Sync or GetNameservers call.
+ *
  * @param array $params
  * @return array
  */
 function spaceship_RegisterDomain($params)
 {
     $client = _spaceship_get_client($params);
+    $domain = $params['domainname'];
 
     try {
         // 1. Prepare Contacts
-        $contactTypes = ['registrant', 'admin', 'tech', 'billing'];
         $contactIds = [];
-
-        foreach ($contactTypes as $type) {
+        foreach (['registrant', 'admin', 'tech', 'billing'] as $type) {
             $contactIds[$type] = _spaceship_save_contact($client, $params, $type);
         }
 
         // 2. Register Domain
         $registrationData = [
             'autoRenew' => false,
-            'years' => $params['regperiod'],
-            'contacts' => [
-                'registrant' => $contactIds['registrant'],
-                'admin' => $contactIds['admin'],
-                'tech' => $contactIds['tech'],
-                'billing' => $contactIds['billing'],
-            ],
-            'nameservers' => [
-                'provider' => 'custom',
-                'hosts' => [
-                    $params['ns1'],
-                    $params['ns2'],
-                ],
-            ],
+            'years' => (int) $params['regperiod'],
             'privacyProtection' => [
-                'isActive' => isset($params['idprotection']) ? (bool) $params['idprotection'] : false,
-                'level' => (isset($params['idprotection']) && $params['idprotection']) ? 'high' : 'public',
+                'level' => !empty($params['idprotection']) ? 'high' : 'public',
                 'userConsent' => true,
             ],
+            'contacts' => $contactIds,
         ];
 
-        if (!empty($params['ns3']))
-            $registrationData['nameservers']['hosts'][] = $params['ns3'];
-        if (!empty($params['ns4']))
-            $registrationData['nameservers']['hosts'][] = $params['ns4'];
-        if (!empty($params['ns5']))
-            $registrationData['nameservers']['hosts'][] = $params['ns5'];
+        $client->request('POST', "/domains/{$domain}", $registrationData, 'RegisterDomain');
+        $operationId = $client->getLastHeader('spaceship-async-operationid');
 
-        $client->request('POST', "/domains/{$params['domainname']}", $registrationData, 'RegisterDomain');
+        // 3. Wait for the async operation
+        $operation = _spaceship_wait_for_operation($client, $operationId);
+        if ($operation['status'] === 'failed') {
+            return ['error' => 'Spaceship registration failed' . ($operation['message'] !== '' ? ': ' . $operation['message'] : '.')];
+        }
+
+        // 4. Nameservers
+        $hosts = _spaceship_nameserver_hosts($params);
+        if (!empty($hosts)) {
+            Cache::set($domain, 'pending_nameservers', $hosts, 30 * 86400);
+            if ($operation['status'] === 'success') {
+                _spaceship_apply_pending_nameservers($params);
+            }
+        }
 
         return ['success' => true];
     } catch (\Exception $e) {
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'RegisterDomain Error', $params, $e->getMessage());
+            _spaceship_log_error('RegisterDomain Error', $params, $e->getMessage());
         }
         return ['error' => $e->getMessage()];
     }
 }
 
 /**
+ * Nameserver hosts from WHMCS params (ns1-ns5), or [] when fewer than two are set.
+ *
+ * @param array $params
+ * @return array
+ */
+function _spaceship_nameserver_hosts($params)
+{
+    $hosts = [];
+    for ($i = 1; $i <= 5; $i++) {
+        $host = \strtolower(\trim((string) ($params['ns' . $i] ?? ''), " .\t\n\r\0\x0B"));
+        if ($host !== '' && !\in_array($host, $hosts, true)) {
+            $hosts[] = $host;
+        }
+    }
+
+    return \count($hosts) >= 2 ? $hosts : [];
+}
+
+/**
+ * Apply nameservers saved during registration, once the domain exists.
+ *
+ * @param array $params
+ * @param array|null $domainInfo GET /domains/{domain} result, if already fetched
+ * @return bool True if nameservers were applied
+ */
+function _spaceship_apply_pending_nameservers($params, $domainInfo = null)
+{
+    $domain = $params['domainname'];
+    $hosts = Cache::get($domain, 'pending_nameservers');
+    if (empty($hosts) || !\is_array($hosts)) {
+        return false;
+    }
+
+    if ($domainInfo !== null && isset($domainInfo['lifecycleStatus']) && $domainInfo['lifecycleStatus'] === 'creating') {
+        return false;
+    }
+
+    try {
+        $client = _spaceship_get_client($params);
+        $client->request('PUT', "/domains/{$domain}/nameservers", [
+            'provider' => 'custom',
+            'hosts' => \array_values($hosts),
+        ], 'SaveNameservers (after registration)');
+        Cache::forget($domain, 'pending_nameservers');
+        Cache::forget($domain, 'domain_info');
+        return true;
+    } catch (\Exception $e) {
+        if (\function_exists('logModuleCall')) {
+            \logModuleCall('spaceship', 'Pending Nameservers Error', $hosts, $e->getMessage());
+        }
+        return false;
+    }
+}
+
+/**
+ * Poll an async operation for a short time.
+ *
+ * @param ApiClient $client
+ * @param string|null $operationId
+ * @param int $maxSeconds
+ * @return array ['status' => 'success'|'failed'|'pending', 'message' => string]
+ */
+function _spaceship_wait_for_operation($client, $operationId, $maxSeconds = 20)
+{
+    if (empty($operationId) || !\preg_match('/^[a-zA-Z0-9]+$/', (string) $operationId)) {
+        return ['status' => 'pending', 'message' => ''];
+    }
+
+    $waited = 0;
+    while (true) {
+        try {
+            $operation = $client->request('GET', "/async-operations/{$operationId}", [], 'GetAsyncOperation');
+        } catch (\Exception $e) {
+            return ['status' => 'pending', 'message' => $e->getMessage()];
+        }
+
+        $status = isset($operation['status']) ? (string) $operation['status'] : 'pending';
+        if ($status === 'success' || $status === 'failed') {
+            $message = '';
+            if ($status === 'failed' && isset($operation['details'])) {
+                $message = \is_string($operation['details']) ? $operation['details'] : \json_encode($operation['details']);
+            }
+            return ['status' => $status, 'message' => $message];
+        }
+
+        if ($waited >= $maxSeconds) {
+            return ['status' => 'pending', 'message' => ''];
+        }
+        if (!\defined('SPACESHIP_NO_SLEEP')) {
+            \sleep(2);
+        }
+        $waited += 2;
+    }
+}
+
+/**
  * Renew a domain.
+ *
+ * POST /domains/{domain}/renew requires the current expiration date.
  *
  * @param array $params
  * @return array
@@ -420,16 +915,23 @@ function spaceship_RenewDomain($params)
     $client = _spaceship_get_client($params);
 
     try {
+        $info = _spaceship_get_domain_info($params, true);
+        if (empty($info['expirationDate'])) {
+            return ['error' => 'Could not read the current expiration date from Spaceship.'];
+        }
+
         $renewalData = [
-            'years' => $params['regperiod'],
+            'years' => (int) $params['regperiod'],
+            'currentExpirationDate' => $info['expirationDate'],
         ];
 
         $client->request('POST', "/domains/{$params['domainname']}/renew", $renewalData, 'RenewDomain');
+        Cache::clear($params['domainname']);
 
         return ['success' => true];
     } catch (\Exception $e) {
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'RenewDomain Error', $params, $e->getMessage());
+            _spaceship_log_error('RenewDomain Error', $params, $e->getMessage());
         }
         return ['error' => $e->getMessage()];
     }
@@ -437,6 +939,8 @@ function spaceship_RenewDomain($params)
 
 /**
  * Transfer a domain.
+ *
+ * POST /domains/{domain}/transfer requires privacyProtection and takes no years.
  *
  * @param array $params
  * @return array
@@ -447,32 +951,31 @@ function spaceship_TransferDomain($params)
 
     try {
         // 1. Prepare Contacts
-        $contactTypes = ['registrant', 'admin', 'tech', 'billing'];
         $contactIds = [];
-
-        foreach ($contactTypes as $type) {
+        foreach (['registrant', 'admin', 'tech', 'billing'] as $type) {
             $contactIds[$type] = _spaceship_save_contact($client, $params, $type);
         }
 
         // 2. Request Transfer
         $transferData = [
-            'authCode' => $params['eppcode'] ?? '',
             'autoRenew' => false,
-            'years' => 1,
-            'contacts' => [
-                'registrant' => $contactIds['registrant'],
-                'admin' => $contactIds['admin'],
-                'tech' => $contactIds['tech'],
-                'billing' => $contactIds['billing'],
+            'privacyProtection' => [
+                'level' => !empty($params['idprotection']) ? 'high' : 'public',
+                'userConsent' => true,
             ],
+            'contacts' => $contactIds,
         ];
+        $authCode = \trim((string) ($params['eppcode'] ?? ''));
+        if ($authCode !== '') {
+            $transferData['authCode'] = $authCode;
+        }
 
         $client->request('POST', "/domains/{$params['domainname']}/transfer", $transferData, 'TransferDomain');
 
         return ['success' => true];
     } catch (\Exception $e) {
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'TransferDomain Error', $params, $e->getMessage());
+            _spaceship_log_error('TransferDomain Error', $params, $e->getMessage());
         }
         return ['error' => $e->getMessage()];
     }
@@ -488,10 +991,13 @@ function spaceship_GetNameservers($params)
 {
     try {
         $result = _spaceship_get_domain_info($params);
+        if (_spaceship_apply_pending_nameservers($params, $result)) {
+            $result = _spaceship_get_domain_info($params, true);
+        }
 
         $ns = [];
-        if (isset($result['nameservers']['hosts'])) {
-            foreach ($result['nameservers']['hosts'] as $i => $host) {
+        if (isset($result['nameservers']['hosts']) && \is_array($result['nameservers']['hosts'])) {
+            foreach (\array_values($result['nameservers']['hosts']) as $i => $host) {
                 $ns['ns' . ($i + 1)] = $host;
             }
         }
@@ -499,7 +1005,7 @@ function spaceship_GetNameservers($params)
         return $ns;
     } catch (\Exception $e) {
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'GetNameservers Error', $params, $e->getMessage());
+            _spaceship_log_error('GetNameservers Error', $params, $e->getMessage());
         }
         return ['error' => $e->getMessage()];
     }
@@ -535,8 +1041,10 @@ function spaceship_SaveNameservers($params)
 
         $client->request('PUT', "/domains/{$params['domainname']}/nameservers", $nsData, 'SaveNameservers');
 
-        // Clear cache so user sees new NS immediately
+        // Clear cache so user sees new NS immediately. Nameservers saved during a
+        // pending registration are now out of date and must not be applied later.
         Cache::clear($params['domainname']);
+        Cache::forget($params['domainname'], 'pending_nameservers');
 
         return ['success' => true];
     } catch (\Exception $e) {
@@ -579,7 +1087,7 @@ function spaceship_GetRegistrarLock($params)
         return $isLocked ? 'locked' : 'unlocked';
     } catch (\Exception $e) {
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'GetRegistrarLock Error', $params, $e->getMessage());
+            _spaceship_log_error('GetRegistrarLock Error', $params, $e->getMessage());
         }
         /**
          * Return 'unlocked' on error to allow the user to see the 'Enable Lock' button,
@@ -608,7 +1116,7 @@ function spaceship_GetTransferStatus($params)
         ];
     } catch (\Exception $e) {
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'GetTransferStatus Error', $params, $e->getMessage());
+            _spaceship_log_error('GetTransferStatus Error', $params, $e->getMessage());
         }
         return ['error' => $e->getMessage()];
     }
@@ -639,7 +1147,7 @@ function spaceship_SaveRegistrarLock($params)
         return ['success' => true];
     } catch (\Exception $e) {
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'SaveRegistrarLock Error', $params, $e->getMessage());
+            _spaceship_log_error('SaveRegistrarLock Error', $params, $e->getMessage());
         }
         return ['error' => 'Failed to update lock status: ' . $e->getMessage()];
     }
@@ -657,7 +1165,7 @@ function spaceship_GetIDProtectStatus($params)
         return _spaceship_get_privacy_status($params);
     } catch (\Exception $e) {
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'GetIDProtectStatus Error', $params, $e->getMessage());
+            _spaceship_log_error('GetIDProtectStatus Error', $params, $e->getMessage());
         }
         return '';
     }
@@ -693,7 +1201,7 @@ function spaceship_IDProtectToggle($params)
         return ['success' => true];
     } catch (\Exception $e) {
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'IDProtectToggle Error', $params, $e->getMessage());
+            _spaceship_log_error('IDProtectToggle Error', $params, $e->getMessage());
         }
         return ['error' => $e->getMessage()];
     }
@@ -717,7 +1225,7 @@ function spaceship_GetEPPCode($params)
         ];
     } catch (\Exception $e) {
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'GetEPPCode Error', $params, $e->getMessage());
+            _spaceship_log_error('GetEPPCode Error', $params, $e->getMessage());
         }
         return ['error' => $e->getMessage()];
     }
@@ -727,7 +1235,8 @@ function spaceship_GetEPPCode($params)
  * Synchronize domain status and expiry.
  * 
  * Uses forceful refresh to bypass the in-memory cache and get live 
- * data from the registrar.
+ * data from the registrar. Also applies nameservers saved during a
+ * registration that was still pending.
  *
  * @param array $params
  * @return array
@@ -736,24 +1245,23 @@ function spaceship_Sync($params)
 {
     try {
         $result = _spaceship_get_domain_info($params, true);
+        _spaceship_apply_pending_nameservers($params, $result);
 
         $expiry = new \DateTime($result['expirationDate']);
-        $status = $result['lifecycleStatus'];
+        $status = isset($result['lifecycleStatus']) ? $result['lifecycleStatus'] : '';
 
         /**
-         * Status Mapping:
-         * Spaceship uses granular lifecycle statuses that need to be grouped
-         * for WHMCS's binary Active/Expired/Redemption logic.
+         * Status Mapping (lifecycleStatus): creating, registered, grace1, grace2, redemption.
          */
         return [
             'expirydate' => $expiry->format('Y-m-d'),
             'active' => ($status === 'registered'),
-            'expired' => (in_array($status, ['expired', 'grace1', 'grace2', 'redemption'])),
+            'expired' => (\in_array($status, ['expired', 'grace1', 'grace2', 'redemption'], true)),
             'redemption' => ($status === 'redemption'),
         ];
     } catch (\Exception $e) {
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'Sync Error', $params, $e->getMessage());
+            _spaceship_log_error('Sync Error', $params, $e->getMessage());
         }
         return ['error' => $e->getMessage()];
     }
@@ -775,30 +1283,33 @@ function spaceship_GetContactDetails($params)
         $contacts = [];
 
         foreach (['registrant', 'admin', 'tech', 'billing'] as $type) {
-            if (isset($domainInfo['contacts'][$type])) {
-                $contactId = $domainInfo['contacts'][$type];
-
-                // Deduplication: If we already fetched this ID in this call or a previous one in same process
-                if (!isset($localContactCache[$contactId])) {
-                    $localContactCache[$contactId] = $client->request('GET', "/contacts/{$contactId}", [], 'GetContactDetails');
-                }
-
-                $details = $localContactCache[$contactId];
-                $whmcsType = ucfirst($type);
-                $contacts[$whmcsType] = [
-                    'First Name' => $details['firstName'],
-                    'Last Name' => $details['lastName'],
-                    'Organization Name' => isset($details['organization']) ? $details['organization'] : '',
-                    'Email Address' => $details['email'],
-                    'Address 1' => $details['address1'],
-                    'Address 2' => isset($details['address2']) ? $details['address2'] : '',
-                    'City' => $details['city'],
-                    'State' => $details['stateProvince'],
-                    'Postcode' => $details['postalCode'],
-                    'Country' => $details['country'],
-                    'Phone Number' => $details['phone'],
-                ];
+            if (empty($domainInfo['contacts'][$type])) {
+                continue;
             }
+            $contactId = $domainInfo['contacts'][$type];
+
+            // Deduplication: If we already fetched this ID in this call or a previous one in same process
+            if (!isset($localContactCache[$contactId])) {
+                $localContactCache[$contactId] = $client->request('GET', "/contacts/{$contactId}", [], 'GetContactDetails');
+            }
+
+            $details = (array) $localContactCache[$contactId];
+            $field = function ($key) use ($details) {
+                return isset($details[$key]) ? (string) $details[$key] : '';
+            };
+            $contacts[\ucfirst($type)] = [
+                'First Name' => $field('firstName'),
+                'Last Name' => $field('lastName'),
+                'Organization Name' => $field('organization'),
+                'Email Address' => $field('email'),
+                'Address 1' => $field('address1'),
+                'Address 2' => $field('address2'),
+                'City' => $field('city'),
+                'State' => $field('stateProvince'),
+                'Postcode' => $field('postalCode'),
+                'Country' => $field('country'),
+                'Phone Number' => $field('phone'),
+            ];
         }
 
         return $contacts;
@@ -810,6 +1321,9 @@ function spaceship_GetContactDetails($params)
 /**
  * Save contact details for a domain.
  *
+ * Each contact is saved with PUT /contacts (the only documented method),
+ * then assigned with PUT /domains/{domain}/contacts.
+ *
  * @param array $params
  * @return array
  */
@@ -820,37 +1334,35 @@ function spaceship_SaveContactDetails($params)
     try {
         $contactIds = [];
 
-        // We need to map WHMCS Contact Details array to the format our helper expects
-        // or just use the same deduplication logic here manually.
         foreach (['Registrant', 'Admin', 'Tech', 'Billing'] as $type) {
-            $typeLower = strtolower($type);
-            $details = $params['contactdetails'][$type];
-
-            $contactData = [
-                'firstName' => $details['First Name'],
-                'lastName' => $details['Last Name'],
-                'organization' => $details['Organization Name'],
-                'email' => $details['Email Address'],
-                'address1' => $details['Address 1'],
-                'address2' => $details['Address 2'],
-                'city' => $details['City'],
-                'country' => $details['Country'],
-                'stateProvince' => $details['State'],
-                'postalCode' => $details['Postcode'],
-                'phone' => $details['Phone Number'],
-            ];
-
-            // Use the same in-memory cache logic
-            global $spaceshipContactCache;
-            $cacheKey = md5(json_encode($contactData));
-
-            if (isset($spaceshipContactCache[$cacheKey])) {
-                $contactIds[$typeLower] = $spaceshipContactCache[$cacheKey];
-            } else {
-                $contactResult = $client->request('POST', '/contacts', $contactData, 'SaveContactDetails');
-                $contactIds[$typeLower] = $contactResult['contactId'];
-                $spaceshipContactCache[$cacheKey] = $contactResult['contactId'];
+            if (empty($params['contactdetails'][$type]) || !\is_array($params['contactdetails'][$type])) {
+                continue;
             }
+            $details = $params['contactdetails'][$type];
+            $value = function ($key) use ($details) {
+                return isset($details[$key]) ? (string) $details[$key] : '';
+            };
+
+            $country = \strtoupper(\trim($value('Country')));
+            $contactData = _spaceship_build_contact([
+                'firstName' => $value('First Name'),
+                'lastName' => $value('Last Name'),
+                'organization' => $value('Organization Name'),
+                'email' => $value('Email Address'),
+                'address1' => $value('Address 1'),
+                'address2' => $value('Address 2'),
+                'city' => $value('City'),
+                'country' => $country,
+                'stateProvince' => _spaceship_state_name($value('State'), $country),
+                'postalCode' => $value('Postcode'),
+                'phone' => _spaceship_format_phone($value('Phone Number'), $country),
+            ]);
+
+            $contactIds[\strtolower($type)] = _spaceship_put_contact($client, $contactData, 'SaveContactDetails');
+        }
+
+        if (empty($contactIds['registrant'])) {
+            return ['error' => 'Registrant contact details are required.'];
         }
 
         $client->request('PUT', "/domains/{$params['domainname']}/contacts", $contactIds, 'UpdateDomainContacts');
@@ -861,10 +1373,96 @@ function spaceship_SaveContactDetails($params)
         return ['success' => true];
     } catch (\Exception $e) {
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'SaveContactDetails Error', $params, $e->getMessage());
+            _spaceship_log_error('SaveContactDetails Error', $params, $e->getMessage());
         }
         return ['error' => $e->getMessage()];
     }
+}
+
+/**
+ * Record types the WHMCS DNS form edits, and the Spaceship field holding each value.
+ * Other types (SRV, CAA, NS, ...) are never shown and never changed.
+ *
+ * @return array
+ */
+function _spaceship_dns_type_map()
+{
+    return [
+        'A' => ['value' => 'address', 'priority' => null],
+        'AAAA' => ['value' => 'address', 'priority' => null],
+        'CNAME' => ['value' => 'cname', 'priority' => null],
+        'MX' => ['value' => 'exchange', 'priority' => 'preference'],
+        'TXT' => ['value' => 'value', 'priority' => null],
+    ];
+}
+
+/**
+ * Fetch all DNS records of a domain (GET /dns/records/{domain} is paginated).
+ *
+ * @param ApiClient $client
+ * @param string $domain
+ * @return array Raw Spaceship records
+ */
+function _spaceship_fetch_dns_records($client, $domain)
+{
+    $items = [];
+    $take = 100;
+    $skip = 0;
+    do {
+        $result = $client->request('GET', "/dns/records/{$domain}", ['take' => $take, 'skip' => $skip], 'GetDNS');
+        $page = isset($result['items']) && \is_array($result['items']) ? $result['items'] : [];
+        $items = \array_merge($items, $page);
+        $skip += $take;
+        $total = isset($result['total']) ? (int) $result['total'] : 0;
+    } while (\count($page) === $take && $skip < $total);
+
+    return $items;
+}
+
+/**
+ * Convert a raw Spaceship record to a WHMCS record, or null if WHMCS can't edit it.
+ *
+ * Only records of the "custom" group are editable; product, personal
+ * nameserver and other system records are left alone.
+ *
+ * @param array $item
+ * @return array|null
+ */
+function _spaceship_dns_item_to_record($item)
+{
+    $map = _spaceship_dns_type_map();
+    $type = \strtoupper((string) ($item['type'] ?? ''));
+    if (!isset($map[$type])) {
+        return null;
+    }
+    if (isset($item['group']['type']) && $item['group']['type'] !== 'custom') {
+        return null;
+    }
+
+    return [
+        'hostname' => (string) ($item['name'] ?? '@'),
+        'type' => $type,
+        'address' => (string) ($item[$map[$type]['value']] ?? ''),
+        'priority' => $map[$type]['priority'] ? (string) ($item[$map[$type]['priority']] ?? '') : '',
+    ];
+}
+
+/**
+ * Comparison key for a WHMCS-format record (TXT values are case-sensitive).
+ *
+ * @param array $record
+ * @return string
+ */
+function _spaceship_dns_record_key($record)
+{
+    $type = \strtoupper($record['type']);
+    $address = \trim((string) $record['address']);
+    if ($type !== 'TXT') {
+        $address = \strtolower(\rtrim($address, '.'));
+    }
+    $hostname = \strtolower(\trim((string) $record['hostname']));
+
+    return \implode('|', [$type, $hostname === '' ? '@' : $hostname, $address, \trim((string) $record['priority'])]);
 }
 
 /**
@@ -878,24 +1476,11 @@ function spaceship_GetDNS($params)
     $client = _spaceship_get_client($params);
 
     try {
-        // Spaceship requires 'take' and 'skip' for DNS record retrieval
-        $requestParams = [
-            'take' => 100, // Fetch up to 100 records
-            'skip' => 0
-        ];
-
-        $result = $client->request('GET', "/dns/records/{$params['domainname']}", $requestParams, 'GetDNS');
         $records = [];
-
-        if (isset($result['items'])) {
-            foreach ($result['items'] as $item) {
-                // Map Spaceship fields to WHMCS
-                $records[] = [
-                    'hostname' => $item['name'],
-                    'type' => $item['type'],
-                    'address' => isset($item['address']) ? $item['address'] : (isset($item['target']) ? $item['target'] : ''),
-                    'priority' => isset($item['priority']) ? $item['priority'] : '',
-                ];
+        foreach (_spaceship_fetch_dns_records($client, $params['domainname']) as $item) {
+            $record = \is_array($item) ? _spaceship_dns_item_to_record($item) : null;
+            if ($record !== null) {
+                $records[] = $record;
             }
         }
 
@@ -904,12 +1489,12 @@ function spaceship_GetDNS($params)
         $message = $e->getMessage();
 
         // Friendly translation for common DNS setup issues
-        if (strpos($message, '404') !== false) {
+        if (\strpos($message, '404') !== false) {
             $message = "DNS records not found. This domain might not be using Spaceship nameservers.";
         }
 
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'GetDNS Error', $params, $e->getMessage());
+            _spaceship_log_error('GetDNS Error', $params, $e->getMessage());
         }
         return ['error' => $message];
     }
@@ -918,55 +1503,108 @@ function spaceship_GetDNS($params)
 /**
  * Save DNS records for a domain.
  *
+ * PUT /dns/records/{domain} only adds records (or updates TTL); it does not
+ * replace the zone. So new records are saved first (with force, as the old
+ * version of an edited record still exists), then records removed in
+ * WHMCS are deleted with DELETE /dns/records/{domain}. Only editable custom
+ * records (A, AAAA, CNAME, MX, TXT) are ever deleted.
+ *
  * @param array $params
  * @return array
  */
 function spaceship_SaveDNS($params)
 {
     $client = _spaceship_get_client($params);
+    $domain = $params['domainname'];
+    $map = _spaceship_dns_type_map();
 
     try {
-        $recordsToSync = [];
-        foreach ($params['dnsrecords'] as $record) {
-            if (empty($record['hostname']) || empty($record['address']))
-                continue;
+        // Current editable records, keyed
+        $existing = [];
+        foreach (_spaceship_fetch_dns_records($client, $domain) as $item) {
+            $record = \is_array($item) ? _spaceship_dns_item_to_record($item) : null;
+            if ($record !== null) {
+                $existing[_spaceship_dns_record_key($record)] = $item;
+            }
+        }
 
-            $recordData = [
+        // Submitted records, keyed
+        $wanted = [];
+        foreach ((array) ($params['dnsrecords'] ?? []) as $record) {
+            if (!\is_array($record)) {
+                continue;
+            }
+            $type = \strtoupper(\trim((string) ($record['type'] ?? '')));
+            $address = \trim((string) ($record['address'] ?? ''));
+            if ($address === '' || !isset($map[$type])) {
+                continue; // blank row or a type Spaceship can't take from this form
+            }
+
+            $hostname = \trim((string) ($record['hostname'] ?? ''));
+            $suffix = '.' . \strtolower($domain);
+            if (\strtolower(\rtrim($hostname, '.')) === \strtolower($domain)) {
+                $hostname = '@';
+            } elseif (\substr(\strtolower(\rtrim($hostname, '.')), -\strlen($suffix)) === $suffix) {
+                $hostname = \substr(\rtrim($hostname, '.'), 0, -\strlen($suffix));
+            }
+            if ($hostname === '') {
+                $hostname = '@';
+            }
+
+            $priority = '';
+            if ($map[$type]['priority']) {
+                $priority = \trim((string) ($record['priority'] ?? ''));
+                if ($priority === '' || $priority === 'N/A') {
+                    $priority = '10';
+                }
+                $priority = (string) (int) $priority;
+            }
+
+            $clean = ['hostname' => $hostname, 'type' => $type, 'address' => $address, 'priority' => $priority];
+            $wanted[_spaceship_dns_record_key($clean)] = $clean;
+        }
+
+        // Save new records first, so a failed save deletes nothing
+        $toSave = [];
+        foreach ($wanted as $key => $record) {
+            if (isset($existing[$key])) {
+                continue;
+            }
+            $item = [
                 'type' => $record['type'],
                 'name' => $record['hostname'],
                 'ttl' => 3600,
+                $map[$record['type']]['value'] => $record['address'],
             ];
-
-            if ($record['type'] === 'MX') {
-                $recordData['target'] = $record['address'];
-                $recordData['priority'] = !empty($record['priority']) ? intval($record['priority']) : 10;
-            } elseif (in_array($record['type'], ['CNAME', 'SRV'])) {
-                $recordData['target'] = $record['address'];
-                if ($record['type'] === 'SRV' && !empty($record['priority'])) {
-                    $recordData['priority'] = intval($record['priority']);
-                }
-            } else {
-                $recordData['address'] = $record['address'];
+            if ($map[$record['type']]['priority']) {
+                $item[$map[$record['type']]['priority']] = (int) $record['priority'];
             }
-
-            $recordsToSync[] = $recordData;
+            $toSave[] = $item;
         }
 
-        if (!empty($recordsToSync)) {
-            /** 
-             * Spaceship API Update DNS records Spec:
-             * Endpoint: PUT /v1/dns/records/{domain}
-             * Payload: {"items": [...records]}
-             * This replaces the entire record set for the zone.
-             */
-            $dnsPayload = [
-                'items' => $recordsToSync
-            ];
-            $client->request('PUT', "/dns/records/{$params['domainname']}", $dnsPayload, 'SaveDNS');
+        if (!empty($toSave)) {
+            // force: the old record still exists at this point (it is deleted below), so
+            // changing a CNAME, or switching a name between A and CNAME, would otherwise conflict
+            $client->request('PUT', "/dns/records/{$domain}", ['force' => true, 'items' => $toSave], 'SaveDNS');
+        }
+
+        $toDelete = [];
+        foreach ($existing as $key => $item) {
+            if (!isset($wanted[$key])) {
+                unset($item['ttl'], $item['group']);
+                $toDelete[] = $item;
+            }
+        }
+
+        if (!empty($toDelete)) {
+            $client->request('DELETE', "/dns/records/{$domain}", $toDelete, 'DeleteDNS');
         }
 
         return ['success' => true];
     } catch (\Exception $e) {
+        if (\function_exists('logModuleCall')) {
+            _spaceship_log_error('SaveDNS Error', $params, $e->getMessage());
+        }
         return ['error' => $e->getMessage()];
     }
 }
@@ -1002,7 +1640,7 @@ function spaceship_RegisterNameserver($params)
         return ['success' => true];
     } catch (\Exception $e) {
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'RegisterNameserver Error', $params, $e->getMessage());
+            _spaceship_log_error('RegisterNameserver Error', $params, $e->getMessage());
         }
         return ['error' => $e->getMessage()];
     }
@@ -1035,7 +1673,7 @@ function spaceship_ModifyNameserver($params)
         return ['success' => true];
     } catch (\Exception $e) {
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'ModifyNameserver Error', $params, $e->getMessage());
+            _spaceship_log_error('ModifyNameserver Error', $params, $e->getMessage());
         }
         return ['error' => $e->getMessage()];
     }
@@ -1057,7 +1695,7 @@ function spaceship_DeleteNameserver($params)
         return ['success' => true];
     } catch (\Exception $e) {
         if (\function_exists('logModuleCall')) {
-            \logModuleCall('spaceship', 'DeleteNameserver Error', $params, $e->getMessage());
+            _spaceship_log_error('DeleteNameserver Error', $params, $e->getMessage());
         }
         return ['error' => $e->getMessage()];
     }

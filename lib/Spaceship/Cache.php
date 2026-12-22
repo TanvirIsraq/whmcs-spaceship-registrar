@@ -93,13 +93,38 @@ class Cache
     /**
      * Clear the cache for a domain (used after update actions).
      *
+     * Keys starting with "pending_" (work still to do, such as nameservers
+     * saved during a pending registration) are kept.
+     *
      * @param string $domain
      * @return void
      */
     public static function clear($domain)
     {
         try {
-            \WHMCS\Database\Capsule::table(self::TABLE)->where('domain_name', $domain)->delete();
+            \WHMCS\Database\Capsule::table(self::TABLE)
+                ->where('domain_name', $domain)
+                ->where('cache_key', 'not like', 'pending\\_%')
+                ->delete();
+        } catch (\Throwable $e) {
+            // Fail silently
+        }
+    }
+
+    /**
+     * Remove one cached value for a domain.
+     *
+     * @param string $domain
+     * @param string $key
+     * @return void
+     */
+    public static function forget($domain, $key)
+    {
+        try {
+            \WHMCS\Database\Capsule::table(self::TABLE)
+                ->where('domain_name', $domain)
+                ->where('cache_key', $key)
+                ->delete();
         } catch (\Throwable $e) {
             // Fail silently
         }
